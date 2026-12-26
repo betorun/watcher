@@ -1,70 +1,139 @@
-# Kubernetes Watcher
+# watcher
 
-A high-performance, resilient, and enterprise-ready Kubernetes agent designed to observe pod failures and notify a central management plane.
+L'agent que Bisocloud pose dans **chaque cluster Kubernetes** qu'il pilote.
+Il regarde les pods des projets clients et prévient l'API (betorunapi)
+quand l'un d'eux va mal : plantage en boucle, mémoire dépassée, image
+introuvable, pod expulsé…
 
-## Key Features
+Vous arrivez dans l'équipe ? Les noms du projet (Bisorun, Bisocloud,
+betorun, kubemanager) et la liste des dépôts sont expliqués dans le README
+de **betorunapi**. Côté API, le watcher est décrit dans
+`docs/modules/clusters.md` de betorunapi (ADR 0004 : pourquoi un programme
+à part).
 
-- **High Availability**: Built-in leader election using Kubernetes Leases to ensure only one instance is active per cluster.
-- **Dynamic Fleet Management**: Automatically enrolls clusters and fetches remote configurations at runtime.
-- **Efficient Observation**: Uses Shared Informers and dynamic namespace discovery (via labels) to scale to thousands of pods.
-- **Process Resilience**: Implements circuit breakers and exponential backoff to protect against backend saturation.
-- **Cloud-Native Observability**: Integrated Prometheus metrics, JSON structured logging, and pprof debugging.
+## Ce qu'il fait
 
-## Project Structure
+Au démarrage, puis en continu :
 
-- [`cmd/server/`](cmd/server/): Main entry point. Handles signal handling, leader election, and the HTTP health/metrics server.
-- [`internal/config/`](internal/config/): Configuration management using Viper (YAML, Env, Flags).
-- [`internal/kubernetes/`](internal/kubernetes/): Core logic for watching resources and processing events (filtering, deduplication, batching).
-- [`internal/restate/`](internal/restate/): Resilient client for communicating with the Restate backend.
-- [`internal/metrics/`](internal/metrics/): Prometheus metric definitions.
+1. **S'enregistre** auprès de l'API : `ClusterService/Enroll`.
+2. **Lit sa configuration** à distance : `ConfigService/<cluster>/Get`
+   (motifs suivis, délai anti-doublon, taille des lots), relue toutes les
+   5 minutes.
+3. **Regarde les pods** des namespaces gérés (label
+   `kubemanager.io/managed=true`) et envoie leurs incidents par lots :
+   `ProjectService/<cluster>/onPodEvent`.
+4. **Publie les clés de signature** des comptes de service du cluster :
+   `ClusterService/<cluster>/ServiceAccountKeys`. L'API s'en sert pour
+   accepter les jetons des applications qui tournent sous un compte de
+   service Bisocloud.
 
-## Getting Started
+Motifs suivis par défaut : `CrashLoopBackOff`, `ImagePullBackOff`,
+`CreateContainerConfigError`, `OOMKilled`, `Failed`, `Evicted`.
 
-### Development
+Une seule copie travaille à la fois (élection par *Lease* Kubernetes). Les
+appels à l'API sont protégés par un coupe-circuit et des reprises
+espacées : si l'API tombe, le watcher ne la noie pas.
 
-```bash
-# Build the binary
-make build
+**Attention au nom « restate ».** Le dossier `internal/restate`, l'option
+`--restate-url` et la forme des chemins (`Service/<clé>/méthode`) viennent
+d'un ancien choix. Aujourd'hui, le watcher parle directement à l'API
+Bisocloud, sous `/kmanager/v1/clusters`. Il n'y a pas de serveur Restate.
 
-# Run locally (requires KUBECONFIG)
-./bin/watcher --restate-url "http://localhost:9090" --cluster-id "dev-001"
+## Le code
+
+| Dossier | Contenu |
+|---|---|
+| `cmd/server` | Point d'entrée : signaux, élection, serveur santé et mesures. |
+| `internal/kubernetes` | Le moteur : surveillance des pods, filtre, anti-doublon, lots ; clés OIDC du cluster. |
+| `internal/restate` | Le client de l'API Bisocloud (voir plus haut pour le nom). |
+| `internal/auth` | Connexion à l'API : fichier de clé ou clé d'API. |
+| `internal/config` | Réglages : options, variables d'environnement, `config.yaml`. |
+| `internal/metrics` | Mesures Prometheus. |
+| `chart/` | Chart Helm d'installation dans un cluster. |
+
+## Lancer en local
+
+Prérequis : Go 1.27, un cluster de dev (k3d) dans `KUBECONFIG`, l'API qui
+tourne en local.
+
+```sh
+go build -o bin/watcher ./cmd/server
+./bin/watcher \
+  --restate-url http://127.0.0.1:8080/kmanager/v1/clusters \
+  --cluster-id dev-local \
+  --key-file ./key.json
 ```
 
-### Configuration
+Le fichier de clé se crée dans la console, page des clés de cluster (type
+« fichier de clé »). Ne le commitez jamais.
 
-The watcher is configured via `config.yaml`, environment variables, or flags. See [`internal/config/README.md`](internal/config/README.md) for details.
+## Connexion à l'API
 
-### Authentication
+Le watcher se connecte comme **compte de service de son cluster**. Une clé
+ne marche que pour le cluster pour lequel elle a été créée. Deux façons,
+jamais les deux à la fois :
 
-The watcher authenticates as its cluster's **system service account** on betorun. A credential only works for the cluster it was created for.
+- **Fichier de clé (recommandé)** : `--key-file` ou `WATCHER_KEY_FILE`. Le
+  watcher signe une courte preuve avec sa clé privée et l'échange contre un
+  jeton d'une heure (RFC 7523). Aucun secret durable ne passe sur le
+  réseau. Le jeton est renouvelé 5 minutes avant la fin, et après un 401.
+- **Clé d'API** : `--api-key` ou `WATCHER_API_KEY` (`btr_live_…`), envoyée
+  dans l'en-tête `X-API-Key`.
 
-- **Key file (recommended)**: `--key-file` / `WATCHER_KEY_FILE`. The watcher signs a short assertion with the private key and exchanges it for a 1-hour token with the betorun STS (RFC 7523). No long-lived secret ever goes over the network; tokens are refreshed 5 minutes before expiry and after any 401. With the Helm chart: create the key file in the console (Cluster keys), then `kubectl create secret generic watcher-key-file --from-file=key.json=<file>` and set `kubemanager.keyFileExistingSecret=watcher-key-file`.
-- **API key**: `--api-key` / `WATCHER_API_KEY` (`btr_live_…`), sent as `X-API-Key`.
+Avec le chart Helm :
 
-Set one or the other, not both.
-
-### Workload identity
-
-The watcher publishes its cluster's service account token signing keys (`/.well-known/openid-configuration` and `/openid/v1/jwks`, read-only RBAC) to betorun at startup, every 15 minutes when they change, and at least hourly. betorun uses them to accept the projected tokens of workloads that run as a betorun service account. Set `kubernetes.cluster_id` on the backend to this watcher's cluster ID.
-
-## Observability
-
-- **Metrics**: Available at `:8080/metrics`
-- **Health**: Liveness/Readiness probes at `:8080/healthz` and `:8080/readyz`
-- **Profiling**: pprof available at `:8080/debug/pprof`
-- **Audit Logs**: Processor generated structured logs marked with `AUDIT EVENT`.
-
-## Architecture
-
-```mermaid
-graph TD
-    K8s[Kubernetes API] --> Informer[Shared Informers]
-    Informer --> Manager[Manager]
-    Manager --> EP[EventProcessor]
-    EP --> Batch[Batch Queue]
-    Batch --> RestateClient[RestateClient]
-    RestateClient --> Backend[Restate Backend]
-    
-    Leader[Leader Election] -. controls .-> Manager
-    Config[Remote Config] -. updates .-> EP
+```sh
+kubectl -n <namespace> create secret generic watcher-key-file --from-file=key.json=<fichier>
+# puis, dans les valeurs : kubemanager.keyFileExistingSecret=watcher-key-file
 ```
+
+## Réglages
+
+| Option | Variable | Rôle |
+|---|---|---|
+| `--restate-url` | `RESTATE_URL` | Adresse de l'API, jusqu'à `/clusters` inclus (obligatoire). |
+| `--cluster-id` | `CLUSTER_ID` | Identifiant du cluster, stable (obligatoire). |
+| `--key-file` | `WATCHER_KEY_FILE` | Fichier de clé du compte de service. |
+| `--api-key` | `WATCHER_API_KEY` | Clé d'API, si pas de fichier de clé. |
+| `--watch-namespace-mode` | `WATCH_NAMESPACE_MODE` | `single` (un namespace) ou `label` (tous ceux qui portent le label). |
+| `--watch-namespace` | `WATCH_NAMESPACE` | Le namespace, en mode `single`. |
+| `--managed-ns-label` | `MANAGED_NS_LABEL` | Le label, en mode `label`. |
+| `--http-listen` | `HTTP_LISTEN` | Adresse du serveur santé et mesures (défaut `:8080`). |
+| `--restate-timeout` | `RESTATE_TIMEOUT` | Délai des appels à l'API (défaut `5s`). |
+| `--remote-config-fetch` | `REMOTE_CONFIG_FETCH` | Intervalle de relecture de la configuration (défaut `5m`). |
+
+Le détail est dans [`internal/config/README.md`](internal/config/README.md).
+
+## Surveiller le watcher
+
+Sur `:8080` :
+
+- `/metrics` : mesures Prometheus ;
+- `/healthz` et `/readyz` : sondes de vie et de disponibilité ;
+- `/debug/pprof` : profilage.
+
+Chaque incident envoyé laisse une ligne `AUDIT EVENT` dans les journaux.
+L'API, elle, suit le dernier signe de vie de chaque watcher et alerte s'il
+se tait.
+
+## Vérifier et publier
+
+```sh
+go vet ./...
+go test ./...
+```
+
+La CI ne fait que ces tests. L'image de production est construite,
+scannée et poussée depuis le poste, par les scripts de betorun-prod-bundle
+(`scripts/build-push.sh watcher`). Elle est ensuite posée sur le cluster
+depuis le back-office (« Préparer le cluster »).
+
+## Règles de l'équipe
+
+- On travaille sur `dev`. `main` est la production : on n'y va que par une
+  PR.
+- Commits signés (`git commit -s`). Le sujet suit la forme
+  `<domaine> : <ce qui change>`. Lancez `gitleaks protect --staged` avant
+  chaque commit. Pas de force-push.
+- Aucun secret dans le dépôt ni dans `values.yaml` : clés et fichiers de clé
+  passent par des Secrets Kubernetes.
