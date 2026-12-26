@@ -21,15 +21,17 @@ import (
 )
 
 const (
-	keyFileType    = "betorun_service_account_key"
-	grantJWTBearer = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+	keyFileType = "bisorun_service_account_key"
+	// legacyKeyFileType : clés remises avant le renommage betorun → bisorun.
+	legacyKeyFileType = "betorun_service_account_key"
+	grantJWTBearer    = "urn:ietf:params:oauth:grant-type:jwt-bearer"
 	// assertionTTL : durée de vie de l'assertion envoyée au STS.
 	assertionTTL = 5 * time.Minute
 	// refreshBefore : le jeton est renouvelé avant son expiration.
 	refreshBefore = 5 * time.Minute
 )
 
-// KeyFile : fichier remis par betorun à la création de la clé.
+// KeyFile : fichier remis par Bisorun à la création de la clé.
 type KeyFile struct {
 	Type       string `json:"type"`
 	ClusterID  string `json:"cluster_id"`
@@ -63,7 +65,7 @@ func LoadKeyFile(path, clusterID string, client *http.Client) (*TokenSource, err
 		return nil, fmt.Errorf("parse key file: %w", err)
 	}
 	switch {
-	case f.Type != keyFileType:
+	case f.Type != keyFileType && f.Type != legacyKeyFileType:
 		return nil, fmt.Errorf("key file: type must be %q", keyFileType)
 	case f.Algorithm != algES256:
 		return nil, fmt.Errorf("key file: unsupported algorithm %q", f.Algorithm)

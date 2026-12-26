@@ -133,3 +133,19 @@ func TestTokenSource_STSError(t *testing.T) {
 		t.Fatalf("erreur du STS non remontée : %v", err)
 	}
 }
+
+// Renommage betorun → bisorun : une clé remise avant reste lisible.
+func TestLegacyKeyFileType(t *testing.T) {
+	path, _ := writeKeyFile(t, "https://sts.example/token", "c1")
+	raw, _ := os.ReadFile(path)
+	var f map[string]any
+	_ = json.Unmarshal(raw, &f)
+	f["type"] = legacyKeyFileType
+	raw, _ = json.Marshal(f)
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadKeyFile(path, "c1", nil); err != nil {
+		t.Fatalf("ancienne clé refusée : %v", err)
+	}
+}
